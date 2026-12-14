@@ -252,6 +252,10 @@ EDGE_SUFFIXES = {
     'Azure edge': ('azureedge.net', 'azurefd.net'),
     'Imperva': ('incapdns.net',),
 }
+ELB_HOSTNAME = re.compile(
+    r'(?:dualstack\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)?\.elb(?:\.[a-z0-9-]+)?\.amazonaws\.com(?:\.cn)?',
+    re.IGNORECASE,
+)
 HEADERS = {
     'server', 'via', 'x-cache', 'x-cache-remote', 'server-timing', 'location',
     'x-powered-by', 'x-generator', 'x-aspnet-version', 'x-aspnetmvc-version',
@@ -382,12 +386,14 @@ def parse_headers(raw):
 
 def http_get(url, args):
     marker = '\nSITEPROBE_META\t'
+    https = url.startswith('https://')
+    tls = 'no TLS connection' if https else 'not requested'
     command = [
         'curl', '--disable', '--noproxy', '*', '--globoff', '--silent', '--show-error',
         '--proto', '=http,https', '--connect-timeout', str(args.connect),
         '--max-time', str(args.timeout), '--max-filesize', '1048576',
         '--user-agent', 'SiteProbe/1.0', '--dump-header', '-', '--output', os.devnull,
-        '--write-out', marker + '%{http_code}\t%{remote_ip}\t%{time_total}',
+        '--write-out', marker + '%{http_code}\t%{remote_ip}\t%{time_total}\t%{time_appconnect}',
     ]
     if args.insecure:
         command.append('--insecure')
@@ -397,13 +403,19 @@ def http_get(url, args):
         proc = subprocess.run(command + ['--url', url], capture_output=True, text=True,
                               encoding='utf-8', errors='replace', timeout=args.timeout + 2)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return {'headers': {}, 'cookie_names': [], 'error': f'HTTP: {exc}'}
+        return {'headers': {}, 'cookie_names': [], 'tls': tls, 'error': f'HTTP: {exc}'}
     raw, _, meta = proc.stdout.rpartition(marker)
-    status, ip, elapsed = (meta.split('\t') + ['', '', ''])[:3]
+    status, ip, elapsed, appconnect = (meta.split('\t') + ['', '', '', ''])[:4]
+    http_status = int(status) if status.isascii() and status.isdigit() and status != '000' else None
+    if https:
+        if not args.insecure and proc.returncode in {51, 60, 83}:
+            tls = 'verification failed'
+        elif http_status or float(appconnect or '0') > 0:
+            tls = 'skipped (-k)' if args.insecure else 'verified'
     headers, cookies = parse_headers(raw)
     result = {
-        'status': int(status) if status.isascii() and status.isdigit() and status != '000' else None,
-        'ip': ip, 'duration_s': elapsed, 'curl_code': proc.returncode,
+        'status': http_status, 'ip': ip, 'duration_s': elapsed, 'curl_code': proc.returncode,
+        'tls': tls,
         'headers': headers, 'cookie_names': cookies,
     }
     if proc.returncode == 63 and result['status']:
@@ -440,12 +452,16 @@ def observe(hop):
         for vendor, domains in EDGE_SUFFIXES.items():
             if suffix(alias, domains):
                 add('edge', vendor, f'DNS suffix: {alias}')
+        if ELB_HOSTNAME.fullmatch(alias.rstrip('.')):
+            add('edge', 'AWS ELB', f'ELB DNS name: {alias}')
     strong, weak, _ = http_signals([hop])
     evidence['akamai'].extend(strong + weak)
     if h.get('cf-ray') or 'cloudflare' in server:
         add('edge', 'Cloudflare', 'cf-ray or Cloudflare Server header')
     if h.get('x-amz-cf-id') or 'cloudfront' in server + h.get('via', '').lower():
         add('edge', 'CloudFront', 'x-amz-cf-id or CloudFront Server/Via header')
+    if re.fullmatch(r'awselb(?:/[0-9]+(?:\.[0-9]+)*)?', server):
+        add('edge', 'AWS ELB', f"Server: {h['server']}")
     if h.get('x-azure-ref'):
         add('edge', 'Azure edge', 'x-azure-ref')
     if h.get('x-fastly-request-id') or re.match(r'cache-[a-z]{3}\d+-[A-Z]{3}', h.get('x-served-by', '')):
@@ -593,8 +609,7 @@ def probe(target, args):
         hop = {
             'hop': number, 'url': url, 'hostname': host, 'scheme': parts.scheme,
             'dns': dns_data, 'errors': list(dns_errors), 'headers': {}, 'cookie_names': [],
-            'tls': ('not requested' if args.dns_only or parts.scheme == 'http'
-                    else 'unverified' if args.insecure else 'verification required'),
+            'tls': 'not requested',
         }
         if not args.dns_only:
             hop.update(http_get(url, args))
@@ -680,7 +695,7 @@ def probe(target, args):
         waf_observation = 'Not assessed'
     initial_dns = report['hops'][0]['dns']
     report.update(
-        initial_cname_chain=' | '.join(f'{src} → {dst}' for src, dst in initial_dns.get('cname_chain', [])),
+        initial_cname_chain=' | '.join(f'{src} -> {dst}' for src, dst in initial_dns.get('cname_chain', [])),
         initial_ipv4=' '.join(initial_dns.get('A', [])),
         initial_ipv6=' '.join(initial_dns.get('AAAA', [])),
         final_url=hop['url'] if not args.dns_only else '', http_status=hop.get('status'),

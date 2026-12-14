@@ -27,4 +27,6 @@ The CSV records one row per target in input order and stores per-hop details as 
 
 Each hop lists its matched WAF and security-service rules. **Product-specific** means one source identifies a WAF product. **Corroborated** means multiple sources on that hop identify the same product. **Security-service** covers signals such as bot or challenge features. These labels describe the observed evidence and do not verify enforcement. In CSV, look for `waf_assessment` inside each hop.
 
+Each hop also reports its TLS outcome. HTTPS can show `verified`, `verification failed`, `skipped (-k)`, or `no TLS connection`. Plain HTTP and DNS-only probes record `not requested`.
+
 Use `-e` for domain and IP registration, `--network` for PTR and origin ASN, and `-g` for IP location. These options query external services. Run `python siteprobe.py --help` for all options.
