@@ -421,9 +421,16 @@ def observe(hop):
     host = hop['hostname']
     aliases = [host] + [target for _, target in hop['dns'].get('cname_chain', [])]
     evidence = {'akamai': [], 'edge': {}, 'waf': {}, 'security': {}}
+    matches = {'waf': {}, 'security': {}}
 
     def add(category, vendor, signal):
         evidence[category].setdefault(vendor, []).append(signal)
+
+    def match(category, product, signal, rule_id, source, value):
+        add(category, product, signal)
+        matches[category].setdefault(product, []).append({
+            'id': rule_id, 'source': source, 'matched': value,
+        })
 
     for alias in aliases:
         if suffix(alias, EDGE):
@@ -443,28 +450,56 @@ def observe(hop):
         add('edge', 'Azure edge', 'x-azure-ref')
     if h.get('x-fastly-request-id') or re.match(r'cache-[a-z]{3}\d+-[A-Z]{3}', h.get('x-served-by', '')):
         add('edge', 'Fastly', 'Fastly request or cache identifier')
-    if any(name.startswith(('incap_ses_', 'visid_incap_')) for name in names):
-        add('security', 'Imperva', 'Incapsula cookie name')
+    incapsula_cookies = sorted(name for name in names if name.startswith(('incap_ses_', 'visid_incap_')))
+    if incapsula_cookies:
+        match('security', 'Imperva', 'Incapsula cookie name', 'imperva.incapsula_cookie',
+              'cookie name', ', '.join(incapsula_cookies))
     if h.get('x-sucuri-id') or h.get('x-sucuri-cache') or 'sucuri' in server:
         add('edge', 'Sucuri', 'Sucuri proxy header')
     if h.get('cf-mitigated', '').lower() == 'challenge':
-        add('security', 'Cloudflare', 'cf-mitigated: challenge')
+        match('security', 'Cloudflare', 'cf-mitigated: challenge', 'cloudflare.challenge_header',
+              'cf-mitigated', h['cf-mitigated'])
     bot_cookies = names & {'_abck', 'ak_bmsc', 'bm_sz', 'bm_sv', 'bm_mi', 'bm_lso'}
     if bot_cookies:
-        add('security', 'Akamai', 'Bot-cookie names: ' + ', '.join(sorted(bot_cookies)))
+        cookie_names = ', '.join(sorted(bot_cookies))
+        match('security', 'Akamai', 'Bot-cookie names: ' + cookie_names, 'akamai.bot_cookie',
+              'cookie name', cookie_names)
     if h.get('x-sucuri-block'):
-        add('waf', 'Sucuri Website Firewall', 'x-sucuri-block')
+        match('waf', 'Sucuri Website Firewall', 'x-sucuri-block', 'sucuri.block_header',
+              'x-sucuri-block', h['x-sucuri-block'])
     if re.match(r'blocked_by_custom_response_for_awsmanagedrules', h.get('x-blocked-by-waf', ''), re.I):
-        add('waf', 'AWS WAF', 'AWS Managed Rules block header')
+        match('waf', 'AWS WAF', 'AWS Managed Rules block header', 'aws_waf.managed_rules_block',
+              'x-blocked-by-waf', h['x-blocked-by-waf'])
     if h.get('x-amzn-waf-action', '').lower() in {'captcha', 'challenge'}:
-        add('waf', 'AWS WAF', 'x-amzn-waf-action')
-    if re.search(r'\bmod[_ -]?security\b', server):
-        add('waf', 'ModSecurity', 'ModSecurity Server header')
-    if re.search(r'\bwf[_-]?waf\b', server):
-        add('waf', 'Wordfence', 'Wordfence WAF Server header')
+        match('waf', 'AWS WAF', 'x-amzn-waf-action', 'aws_waf.action_header',
+              'x-amzn-waf-action', h['x-amzn-waf-action'])
+    if token := re.search(r'\bmod[_ -]?security\b', h.get('server', ''), re.I):
+        match('waf', 'ModSecurity', 'ModSecurity Server header', 'modsecurity.server_token',
+              'server', token.group())
+    if token := re.search(r'\bwf[_-]?waf\b', h.get('server', ''), re.I):
+        match('waf', 'Wordfence', 'Wordfence WAF Server header', 'wordfence.server_token',
+              'server', token.group())
     if 'fortiwafsid' in names:
-        add('waf', 'FortiWeb', 'FORTIWAFSID cookie name')
-    return evidence, strong
+        match('waf', 'FortiWeb', 'FORTIWAFSID cookie name', 'fortiweb.session_cookie',
+              'cookie name', 'FORTIWAFSID')
+
+    findings = []
+    for product, rules in matches['waf'].items():
+        sources = {rule['source'] for rule in rules}
+        strength = 'corroborated' if len(sources) > 1 else 'product-specific'
+        findings.append({'product': product, 'strength': strength, 'rules': rules})
+    for product, rules in matches['security'].items():
+        findings.append({'product': product, 'strength': 'security-service', 'rules': rules})
+
+    if matches['waf']:
+        status = 'WAF signature observed'
+    elif matches['security']:
+        status = 'Security service signal'
+    elif hop.get('status'):
+        status = 'No WAF signal observed'
+    else:
+        status = 'Not assessed'
+    return evidence, strong, {'status': status, 'findings': findings}
 
 
 @functools.lru_cache(maxsize=4096)
@@ -568,8 +603,9 @@ def probe(target, args):
         location = hop['headers'].get('location')
         if location:
             hop['headers']['location'] = redact_userinfo(location)
-        evidence, strong = observe(hop)
+        evidence, strong, waf_assessment = observe(hop)
         hop['evidence'] = evidence
+        hop['waf_assessment'] = waf_assessment
         hop['enrichment'] = enrich(hop, args)
         report['hops'].append(hop)
 
@@ -799,7 +835,9 @@ def table(report, verbosity):
         if verbosity and 'curl_code' in hop:
             field('curl exit code', hop['curl_code'])
         for category, signals in hop['evidence'].items():
-            label = category.upper() if category == 'waf' else category.title()
+            if category in {'waf', 'security'}:
+                continue
+            label = category.title()
             if isinstance(signals, dict):
                 for vendor, values in signals.items():
                     for value in values:
@@ -807,6 +845,12 @@ def table(report, verbosity):
             else:
                 for signal in signals:
                     field(label, signal)
+        assessment = hop['waf_assessment']
+        field('Hop WAF', assessment['status'])
+        for finding in assessment['findings']:
+            field('Evidence', f"{finding['product']} | {finding['strength']}")
+            for rule in finding['rules']:
+                field('Matched rule', f"{rule['id']} | {rule['source']} = {rule['matched']}")
         for name, value in hop['enrichment'].items():
             if name == 'registration_domain_guess' and value == data.get(name):
                 continue
