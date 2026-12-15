@@ -278,13 +278,14 @@ LEGACY_CSV_FIELDS = (
     'waf_observation', 'waf_products', 'security_services', 'checked_utc', 'duration_s', 'settings',
     'errors', 'hops',
 )
-CSV_FIELDS = LEGACY_CSV_FIELDS + (
+PREVIOUS_CSV_FIELDS = LEGACY_CSV_FIELDS + (
     'final_http_version', 'final_dns_ms', 'final_connect_ms', 'final_tls_handshake_ms',
     'final_ttfb_ms', 'final_transfer_ms', 'final_cache_status', 'final_cache_age_s',
     'final_vendor_cache', 'final_tls', 'final_cert_issuer', 'final_cert_expires_utc',
     'final_cert_days_remaining', 'final_cert_sha256', 'comparison_status',
     'baseline_checked_utc', 'changes',
 )
+CSV_FIELDS = PREVIOUS_CSV_FIELDS + ('final_cert_cn',)
 REDIRECTS = {301, 302, 303, 307, 308}
 INVALID_HOST_LABEL = re.compile(r'[^a-z0-9-]|^-|-$')
 DNS_CACHE = None
@@ -409,15 +410,49 @@ def curl_supports_certinfo():
     return bool(version and tuple(map(int, version.groups())) >= (7, 88))
 
 
+def certificate_common_name(subject):
+    # DN delimiters can occur inside quoted values or be escaped with a backslash.
+    separator = r'[,;+]'
+    if re.match(r'\s*[\w.]+=', subject):
+        # curl's native formatter also uses a slash before longer uppercase attribute names.
+        separator += r'|/(?=[A-Z]{3,}[\w.]*=)'
+    attributes = re.finditer(
+        r'\s*([\w.]+)\s*=\s*("(?:\\.|[^"\\])*"|(?:\\.|[^\\",+;])*?)'
+        rf'\s*(?:{separator}|$)', subject,
+    )
+    for attribute in attributes:
+        key, value = attribute.groups()
+        if key.casefold() not in {'cn', 'commonname', '2.5.4.3', 'oid.2.5.4.3'}:
+            continue
+        if value.startswith('"'):
+            value = value[1:-1]
+        decoded = bytearray()
+        for part in re.finditer(r'\\([0-9a-fA-F]{2})|\\(.)|([^\\]+)', value):
+            hex_pair, escaped, literal = part.groups()
+            if hex_pair:
+                octet = int(hex_pair, 16)
+                if octet < 32 or octet == 127:
+                    decoded.extend(part[0].encode('ascii'))
+                else:
+                    decoded.append(octet)
+            else:
+                decoded.extend((escaped or literal).encode('utf-8'))
+        return decoded.decode('utf-8', errors='replace')
+    return ''
+
+
 def certificate_details(certinfo):
     # The first certificate in curl's chain is the peer's leaf certificate.
     fields, pem_marker, rest = certinfo.partition('-----BEGIN CERTIFICATE-----')
     details = {}
     for line in fields.splitlines():
         key, _, value = line.partition(':')
-        if value.strip() and key.lower() in {'issuer', 'expire date'}:
-            details.setdefault(key.lower(), value.strip())
+        key = key.lower()
+        if value.strip() and key in {'subject', 'issuer', 'expire date'}:
+            details.setdefault(key, value if key == 'subject' else value.strip())
     cert = {}
+    if common_name := certificate_common_name(details.get('subject', '')):
+        cert['cn'] = common_name
     if 'issuer' in details:
         cert['issuer'] = details['issuer']
     if 'expire date' in details:
@@ -810,6 +845,7 @@ def probe(target, args):
                             if name in CACHE_HEADERS - {'cache-status', 'age'}} or '',
         final_cert_issuer=certificate.get('issuer'), final_cert_expires_utc=certificate.get('expires_utc'),
         final_cert_days_remaining=certificate.get('days_remaining'), final_cert_sha256=certificate.get('sha256'),
+        final_cert_cn=certificate.get('cn'),
         **{f'final_{name}_ms': value for name, value in timings.items()},
     )
     return report
@@ -984,7 +1020,7 @@ def compare_report(report, baseline):
 def resume_prefix(stream, targets, settings):
     reader = csv.DictReader(stream, strict=True)
     fields = tuple(reader.fieldnames or ())
-    if fields not in (CSV_FIELDS, LEGACY_CSV_FIELDS):
+    if fields not in (CSV_FIELDS, PREVIOUS_CSV_FIELDS, LEGACY_CSV_FIELDS):
         raise ValueError('Resume CSV does not have the SiteProbe report header')
     if fields == LEGACY_CSV_FIELDS and 'baseline_sha256' in settings:
         raise ValueError('Comparison needs a CSV with comparison columns; use a new output path')
@@ -1049,6 +1085,8 @@ def table(report, verbosity):
                       'ttfb': 'first byte', 'transfer': 'transfer total'}
             field('HTTP timing', ' | '.join(f'{labels[key]} {value:g} ms' for key, value in timings.items()))
         if cert := hop.get('tls_certificate'):
+            if cert.get('cn'):
+                field('Cert CN', cert['cn'])
             if cert.get('issuer'):
                 field('Cert issuer', cert['issuer'])
             if cert.get('expires_utc'):
