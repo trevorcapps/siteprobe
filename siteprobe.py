@@ -10,12 +10,14 @@ import csv
 from datetime import datetime, timezone
 import fcntl
 import functools
+import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import textwrap
@@ -256,21 +258,32 @@ ELB_HOSTNAME = re.compile(
     r'(?:dualstack\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)?\.elb(?:\.[a-z0-9-]+)?\.amazonaws\.com(?:\.cn)?',
     re.IGNORECASE,
 )
-HEADERS = {
-    'server', 'via', 'x-cache', 'x-cache-remote', 'server-timing', 'location',
+CACHE_HEADERS = {
+    'cache-status', 'age', 'x-cache', 'x-cache-remote', 'akamai-cache-status',
+    'cf-cache-status', 'x-sucuri-cache',
+}
+HEADERS = CACHE_HEADERS | {
+    'server', 'via', 'server-timing', 'location',
     'x-powered-by', 'x-generator', 'x-aspnet-version', 'x-aspnetmvc-version',
-    'akamai-grn', 'akamai-cache-status', 'cf-ray', 'cf-mitigated', 'x-amz-cf-id',
+    'akamai-grn', 'cf-ray', 'cf-mitigated', 'x-amz-cf-id',
     'x-served-by', 'x-fastly-request-id', 'x-azure-ref', 'x-akamai-transformed',
-    'x-akamai-request-id', 'x-akamai-session-info', 'x-sucuri-id', 'x-sucuri-cache',
+    'x-akamai-request-id', 'x-akamai-session-info', 'x-sucuri-id',
     'x-sucuri-block', 'x-amzn-waf-action', 'x-blocked-by-waf', 'x-iinfo',
     'strict-transport-security', 'content-type',
 }
-CSV_FIELDS = (
+LEGACY_CSV_FIELDS = (
     'input', 'source', 'line', 'url', 'hostname', 'initial_cname_chain', 'initial_ipv4',
     'initial_ipv6', 'final_url', 'http_status', 'remote_ip', 'final_server',
     'outcome', 'redirects_followed', 'akamai', 'edge_providers',
     'waf_observation', 'waf_products', 'security_services', 'checked_utc', 'duration_s', 'settings',
     'errors', 'hops',
+)
+CSV_FIELDS = LEGACY_CSV_FIELDS + (
+    'final_http_version', 'final_dns_ms', 'final_connect_ms', 'final_tls_handshake_ms',
+    'final_ttfb_ms', 'final_transfer_ms', 'final_cache_status', 'final_cache_age_s',
+    'final_vendor_cache', 'final_tls', 'final_cert_issuer', 'final_cert_expires_utc',
+    'final_cert_days_remaining', 'final_cert_sha256', 'comparison_status',
+    'baseline_checked_utc', 'changes',
 )
 REDIRECTS = {301, 302, 303, 307, 308}
 INVALID_HOST_LABEL = re.compile(r'[^a-z0-9-]|^-|-$')
@@ -379,21 +392,77 @@ def parse_headers(raw):
             if equal and re.fullmatch(r"[\w!#$%&'*+.^`|~-]{1,128}", name):
                 cookies.add(name)
         elif key in HEADERS:
+            if key == 'cache-status' and key in selected:
+                value = selected[key] + ', ' + value
             selected[key] = ('(present)' if key == 'x-akamai-session-info'
                              else value if key == 'location' else value[:1000])
     return selected, sorted(cookies)
+
+
+def curl_supports_certinfo():
+    try:
+        result = subprocess.run(['curl', '--disable', '--version'], capture_output=True,
+                                text=True, timeout=2, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    version = re.match(r'curl (\d+)\.(\d+)\.', result.stdout)
+    return bool(version and tuple(map(int, version.groups())) >= (7, 88))
+
+
+def certificate_details(certinfo):
+    # The first certificate in curl's chain is the peer's leaf certificate.
+    fields, pem_marker, rest = certinfo.partition('-----BEGIN CERTIFICATE-----')
+    details = {}
+    for line in fields.splitlines():
+        key, _, value = line.partition(':')
+        if value.strip() and key.lower() in {'issuer', 'expire date'}:
+            details.setdefault(key.lower(), value.strip())
+    cert = {}
+    if 'issuer' in details:
+        cert['issuer'] = details['issuer']
+    if 'expire date' in details:
+        value = details['expire date']
+        try:
+            expiry = datetime.fromtimestamp(ssl.cert_time_to_seconds(value), timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            try:
+                iso_value = value.removesuffix(' GMT')
+                if iso_value.endswith('Z'):
+                    iso_value = iso_value[:-1] + '+00:00'
+                expiry = datetime.fromisoformat(iso_value)
+                expiry = expiry.astimezone(timezone.utc) if expiry.tzinfo else expiry.replace(tzinfo=timezone.utc)
+            except ValueError:
+                expiry = None
+        if expiry is not None:
+            cert['expires_utc'] = expiry.isoformat()
+            cert['days_remaining'] = round((expiry - datetime.now(timezone.utc)).total_seconds() / 86400, 2)
+    pem_body, pem_end, _ = rest.partition('-----END CERTIFICATE-----')
+    if pem_marker and pem_end:
+        try:
+            der = ssl.PEM_cert_to_DER_cert(pem_marker + pem_body + pem_end)
+        except ValueError:
+            pass
+        else:
+            if der:
+                cert['sha256'] = hashlib.sha256(der).hexdigest()
+    return cert
 
 
 def http_get(url, args):
     marker = '\nSITEPROBE_META\t'
     https = url.startswith('https://')
     tls = 'no TLS connection' if https else 'not requested'
+    write_out = marker + ('%{http_code}\t%{remote_ip}\t%{time_total}\t%{time_appconnect}'
+                          '\t%{http_version}\t%{time_namelookup}\t%{time_connect}'
+                          '\t%{time_starttransfer}\n')
+    if https and args.curl_certinfo:
+        write_out += '%{certs}'
     command = [
         'curl', '--disable', '--noproxy', '*', '--globoff', '--silent', '--show-error',
         '--proto', '=http,https', '--connect-timeout', str(args.connect),
         '--max-time', str(args.timeout), '--max-filesize', '1048576',
         '--user-agent', 'SiteProbe/1.0', '--dump-header', '-', '--output', os.devnull,
-        '--write-out', marker + '%{http_code}\t%{remote_ip}\t%{time_total}\t%{time_appconnect}',
+        '--write-out', write_out,
     ]
     if args.insecure:
         command.append('--insecure')
@@ -405,19 +474,42 @@ def http_get(url, args):
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {'headers': {}, 'cookie_names': [], 'tls': tls, 'error': f'HTTP: {exc}'}
     raw, _, meta = proc.stdout.rpartition(marker)
-    status, ip, elapsed, appconnect = (meta.split('\t') + ['', '', '', ''])[:4]
+    transfer, _, certinfo = meta.partition('\n')
+    status, ip, elapsed, appconnect, version, lookup, connect, starttransfer = (
+        transfer.split('\t') + [''] * 8
+    )[:8]
     http_status = int(status) if status.isascii() and status.isdigit() and status != '000' else None
+    if version == '1':
+        version = '1.0'
+    resolved_at, connected_at, handshake_at, first_byte_at = (
+        float(value or '0') for value in (lookup, connect, appconnect, starttransfer)
+    )
     if https:
         if not args.insecure and proc.returncode in {51, 60, 83}:
             tls = 'verification failed'
-        elif http_status or float(appconnect or '0') > 0:
+        elif http_status or handshake_at > 0:
             tls = 'skipped (-k)' if args.insecure else 'verified'
+    timings_ms = {}
+    if resolved_at or connected_at:
+        timings_ms['dns'] = round(resolved_at * 1000, 3)
+    if connected_at:
+        timings_ms['connect'] = round(max(0, connected_at - resolved_at) * 1000, 3)
+    if handshake_at and connected_at:
+        timings_ms['tls_handshake'] = round(max(0, handshake_at - connected_at) * 1000, 3)
+    if first_byte_at or http_status:
+        timings_ms['ttfb'] = round(first_byte_at * 1000, 3)
+    if elapsed:
+        timings_ms['transfer'] = round(float(elapsed) * 1000, 3)
     headers, cookies = parse_headers(raw)
     result = {
         'status': http_status, 'ip': ip, 'duration_s': elapsed, 'curl_code': proc.returncode,
-        'tls': tls,
+        'tls': tls, 'http_version': version if http_status and version != '0' else '',
         'headers': headers, 'cookie_names': cookies,
     }
+    if timings_ms:
+        result['timings_ms'] = timings_ms
+    if certinfo and (cert := certificate_details(certinfo)):
+        result['tls_certificate'] = cert
     if proc.returncode == 63 and result['status']:
         # Headers are usable even when curl stops after reaching the body size cap.
         result['body_size_limited'] = True
@@ -706,6 +798,20 @@ def probe(target, args):
         waf_observation=waf_observation, duration_s=round(time.monotonic() - start, 3),
         errors=[f"Hop {item['hop']}: {error}" for item in report['hops'] for error in item['errors']],
     )
+    timings = hop.get('timings_ms', {})
+    certificate = hop.get('tls_certificate', {})
+    headers = hop['headers']
+    age = headers.get('age', '')
+    report.update(
+        final_http_version=hop.get('http_version'), final_tls=hop['tls'],
+        final_cache_status=headers.get('cache-status'),
+        final_cache_age_s=age if age.isascii() and age.isdigit() else '',
+        final_vendor_cache={name: value for name, value in headers.items()
+                            if name in CACHE_HEADERS - {'cache-status', 'age'}} or '',
+        final_cert_issuer=certificate.get('issuer'), final_cert_expires_utc=certificate.get('expires_utc'),
+        final_cert_days_remaining=certificate.get('days_remaining'), final_cert_sha256=certificate.get('sha256'),
+        **{f'final_{name}_ms': value for name, value in timings.items()},
+    )
     return report
 
 
@@ -777,13 +883,111 @@ def csv_text(value):
 
 
 def add_to_csv(writer, report):
-    writer.writerow({field: csv_text(report.get(field, '')) for field in CSV_FIELDS})
+    writer.writerow({field: csv_text(report.get(field, '')) for field in writer.fieldnames})
+
+
+def read_baseline(path):
+    reports = {}
+    digest = hashlib.sha256()
+    with path.open(encoding='utf-8-sig', newline='') as stream:
+        reader = csv.DictReader(stream, strict=True)
+        if not set(LEGACY_CSV_FIELDS).issubset(reader.fieldnames or ()):
+            raise ValueError('Baseline CSV does not have the SiteProbe report header')
+        for row in reader:
+            try:
+                if None in row or None in row.values():
+                    raise ValueError
+                for field in ('hops', 'edge_providers', 'settings'):
+                    row[field] = json.loads(row[field])
+                hops = row['hops']
+                if (not isinstance(row['settings'], dict) or not isinstance(row['edge_providers'], list)
+                        or not isinstance(hops, list) or any(
+                            not isinstance(hop, dict) or not isinstance(hop.get('url'), str)
+                            or not isinstance(hop.get('hostname'), str)
+                            or not isinstance(hop.get('dns'), dict)
+                            or not isinstance(hop['dns'].get('status', {}), dict)
+                            or not isinstance(hop.get('tls_certificate', {}), dict) for hop in hops
+                        )):
+                    raise ValueError
+            except ValueError:
+                raise ValueError(f'Invalid baseline CSV record ending at line {reader.line_num}') from None
+            # Comparison columns from previous runs are not inputs to a new comparison.
+            digest.update(json_cell([row[field] for field in LEGACY_CSV_FIELDS]).encode('ascii'))
+            url = row['url']
+            if url and (url not in reports or row['checked_utc'] >= reports[url]['checked_utc']):
+                reports[url] = {key: row[key] for key in
+                                ('checked_utc', 'final_url', 'outcome', 'edge_providers', 'settings')}
+                reports[url]['hops'] = [
+                    {key: hop[key] for key in ('url', 'hostname', 'dns', 'tls', 'tls_certificate') if key in hop}
+                    for hop in hops
+                ]
+    return reports, digest.hexdigest()
+
+
+def compare_report(report, baseline):
+    changes = []
+    report['changes'] = changes
+    if not report.get('url'):
+        report['comparison_status'] = 'Invalid target'
+        return
+    if baseline is None:
+        report['comparison_status'] = 'No baseline'
+        return
+    report['baseline_checked_utc'] = baseline['checked_utc']
+
+    def record(field, before, after, **context):
+        if before != after:
+            changes.append(dict(field=field, before=before, after=after, **context))
+
+    old_complete = baseline['outcome'] == 'HTTP response'
+    complete = report['outcome'] == 'HTTP response'
+    old_path = [hop['url'] for hop in baseline['hops']]
+    path = [hop['url'] for hop in report['hops']]
+    if old_complete and complete and baseline['final_url'] != report['final_url']:
+        record('final_url', baseline['final_url'], report['final_url'])
+    elif (any(before != after for before, after in zip(old_path, path))
+          or (old_complete and len(path) > len(old_path))
+          or (complete and len(old_path) > len(path))):
+        record('redirect_path', old_path, path)
+
+    old_dns_by_host = {hop['hostname']: hop['dns'] for hop in baseline['hops']}
+    checked_hosts = set()
+    old_hops = {hop['url']: hop for hop in baseline['hops']}
+    for hop in report['hops']:
+        host = hop['hostname']
+        old_dns, dns = old_dns_by_host.get(host, {}), hop['dns']
+        if (host not in checked_hosts and old_dns.get('status', {}).get('CNAME') in {'OK', 'NXDOMAIN'}
+                and dns.get('status', {}).get('CNAME') in {'OK', 'NXDOMAIN'}):
+            record('cname_chain', old_dns.get('cname_chain', []), dns.get('cname_chain', []), hostname=host)
+            checked_hosts.add(host)
+        old = old_hops.get(hop['url'])
+        if old is None:
+            continue
+        if (hop['scheme'] == 'https' and old.get('tls') not in (None, 'not requested')
+                and hop['tls'] != 'not requested'
+                and baseline['settings'].get('insecure') == report['settings']['insecure']):
+            record('tls', old['tls'], hop['tls'], url=hop['url'])
+        old_cert, cert = old.get('tls_certificate', {}), hop.get('tls_certificate', {})
+        if old_cert.get('sha256') and cert.get('sha256'):
+            record('tls_certificate', old_cert['sha256'], cert['sha256'], url=hop['url'])
+        else:
+            for key in ('issuer', 'expires_utc'):
+                if old_cert.get(key) and cert.get(key):
+                    record(f'cert_{key}', old_cert[key], cert[key], url=hop['url'])
+
+    both_dns = baseline['outcome'] == report['outcome'] == 'DNS only'
+    if (old_complete and complete) or both_dns:
+        record('edge_providers', baseline['edge_providers'], report['edge_providers'])
+    report['comparison_status'] = 'Changed' if changes else 'No changes observed'
 
 
 def resume_prefix(stream, targets, settings):
     reader = csv.DictReader(stream, strict=True)
-    if reader.fieldnames != list(CSV_FIELDS):
+    fields = tuple(reader.fieldnames or ())
+    if fields not in (CSV_FIELDS, LEGACY_CSV_FIELDS):
         raise ValueError('Resume CSV does not have the SiteProbe report header')
+    if fields == LEGACY_CSV_FIELDS and 'baseline_sha256' in settings:
+        raise ValueError('Comparison needs a CSV with comparison columns; use a new output path')
     count = 0
     for row in reader:
         count += 1
@@ -800,7 +1004,7 @@ def resume_prefix(stream, targets, settings):
             csv_text(redact_userinfo(target.value)), csv_text(target.source), str(target.line)
         ):
             raise ValueError(f'Resume input differs at target {count}')
-    return count
+    return count, fields
 
 
 def table(report, verbosity):
@@ -838,9 +1042,26 @@ def table(report, verbosity):
             field('Domain guess', data['registration_domain_guess'])
         if report['outcome'] != 'DNS only':
             field('TLS', hop['tls'])
+        if hop.get('http_version'):
+            field('HTTP version', hop['http_version'])
+        if timings := hop.get('timings_ms'):
+            labels = {'dns': 'DNS', 'connect': 'connect', 'tls_handshake': 'TLS handshake',
+                      'ttfb': 'first byte', 'transfer': 'transfer total'}
+            field('HTTP timing', ' | '.join(f'{labels[key]} {value:g} ms' for key, value in timings.items()))
+        if cert := hop.get('tls_certificate'):
+            if cert.get('issuer'):
+                field('Cert issuer', cert['issuer'])
+            if cert.get('expires_utc'):
+                field('Cert expiry UTC', f"{cert['expires_utc']} ({cert['days_remaining']:g} days remaining)")
+            if cert.get('sha256'):
+                field('Cert SHA-256', cert['sha256'])
+        elif hop['tls'] in {'verified', 'skipped (-k)'}:
+            field('Certificate', 'Details unavailable')
         for name, value in hop['headers'].items():
             if name in {'location', 'server'}:
                 field(name.title(), value)
+            elif name in CACHE_HEADERS:
+                field('Cache header', f'{name} = {value}')
             else:
                 field('HTTP header', f'{name} = {value}')
         if hop['cookie_names']:
@@ -886,6 +1107,21 @@ def table(report, verbosity):
     field('WAF', ' | '.join([report['waf_observation']] + report['waf_products']))
     if report['security_services']:
         field('Security', ', '.join(report['security_services']))
+    if report.get('comparison_status'):
+        field('Comparison', report['comparison_status'])
+        if report.get('baseline_checked_utc'):
+            field('Baseline UTC', report['baseline_checked_utc'])
+        change_labels = {'final_url': 'Final URL', 'redirect_path': 'Redirect path',
+                         'cname_chain': 'CNAME chain', 'tls': 'TLS outcome',
+                         'tls_certificate': 'Certificate SHA-256', 'edge_providers': 'Edge providers',
+                         'cert_issuer': 'Certificate issuer', 'cert_expires_utc': 'Certificate expiry UTC'}
+        for change in report['changes']:
+            label = change_labels[change['field']]
+            if location := change.get('url', change.get('hostname')):
+                label += f' at {location}'
+            before, after = (v if isinstance(v, str) else json_cell(v)
+                             for v in (change['before'], change['after']))
+            field('Change', f'{label} | {before} → {after}')
     if verbosity:
         field('Source', f"{report['source']} (line {report['line']})")
         field('Checked UTC', report['checked_utc'])
@@ -907,6 +1143,7 @@ Examples
   python siteprobe.py example.com
   python siteprobe.py -f hosts.txt -e -o report.csv
   python siteprobe.py -f domains.csv -o report.csv --resume
+  python siteprobe.py -f domains.csv --compare report.csv -o current.csv --table
   python siteprobe.py -f export.csv --column Website -o -""",
     )
     parser.add_argument('targets', nargs='*', metavar='URL', help='URLs or hostnames (HTTPS by default)')
@@ -918,6 +1155,8 @@ Examples
     parser.add_argument('-o', '--csv', '--output', metavar='PATH',
                         help='Write an incremental CSV report; use - for stdout')
     parser.add_argument('--resume', action='store_true', help='Resume an existing CSV with the same input and probe settings')
+    parser.add_argument('--compare', type=Path, metavar='BASELINE.csv',
+                        help='Compare observations with a previous SiteProbe CSV by normalized target URL')
     parser.add_argument('--table', action='store_true', help='Also print tables when writing a CSV file')
     parser.add_argument('-v', '--verbose', action='count', default=0,
                         help='Add source, timing and curl exit codes; -vv also shows probe settings')
@@ -955,6 +1194,7 @@ Examples
         parser.error('dnspython is required; install it with python3 -m pip install dnspython or use the existing .venv')
     if (not args.dns_only or args.enrich or args.geo) and not shutil.which('curl'):
         parser.error('curl is required for HTTP collection and enrichment')
+    args.curl_certinfo = not args.dns_only and curl_supports_certinfo()
     args.settings = {name: getattr(args, name) for name in (
         'timeout', 'connect', 'dns_timeout', 'max_hops', 'insecure', 'dns_only',
         'dns_records', 'enrich', 'network', 'geo', 'debug_headers',
@@ -979,8 +1219,16 @@ Examples
     items = targets()
     processed = resumed = 0
     try:
+        baseline = {}
+        if args.compare or args.resume:
+            csv.field_size_limit(sys.maxsize)
+        if args.compare:
+            if args.resume and Path(args.csv).samefile(args.compare):
+                raise ValueError('The baseline and output CSV must be separate files')
+            baseline, args.settings['baseline_sha256'] = read_baseline(args.compare)
         with ExitStack() as stack:
             stack.callback(items.close)
+            fields = CSV_FIELDS
             if args.csv and args.csv != '-':
                 output_path = Path(args.csv)
                 if args.resume:
@@ -988,7 +1236,7 @@ Examples
                     fcntl.flock(output, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     if any(filename != '-' and output_path.samefile(filename) for filename in args.file):
                         raise ValueError('Output CSV must be separate from the input')
-                    resumed = resume_prefix(output, items, args.settings)
+                    resumed, fields = resume_prefix(output, items, args.settings)
                     output.seek(0, 2)
                     # A complete CSV record can be readable even without its final newline.
                     with output_path.open('rb') as raw:
@@ -1000,13 +1248,15 @@ Examples
                     fcntl.flock(output, fcntl.LOCK_EX | fcntl.LOCK_NB)
             else:
                 output = sys.stdout if args.csv else None
-            writer = csv.DictWriter(output, CSV_FIELDS) if output is not None else None
+            writer = csv.DictWriter(output, fields) if output is not None else None
             if writer and not args.resume:
                 writer.writeheader()
                 output.flush()
             reports = run_targets(items, args)
             stack.callback(reports.close)
             for report in reports:
+                if args.compare:
+                    compare_report(report, baseline.get(report.get('url')))
                 if writer:
                     add_to_csv(writer, report)
                     output.flush()
